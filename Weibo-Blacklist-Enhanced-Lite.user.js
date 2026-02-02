@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Weibo Blacklist Enhanced Lite
-// @version      1.1.0-lite
+// @version      1.1.2-lite
 // @description  轻量版：专注于黑名单功能的微博增强工具。全接口劫持并隐藏黑名单用户所有言论与转发；自动同步黑名单；支持增量更新。
 // @author       DanielZenFlow
 // @license      MIT
@@ -772,6 +772,124 @@
     return uids.length;
   }
 
+  /**
+   * 导入黑名单
+   * @param {File} file - 要导入的文件对象
+   * @param {string} mode - 导入模式：'merge' 合并，'replace' 替换
+   * @returns {Promise} 返回导入结果
+   */
+  function importBlacklist(file, mode = 'merge') {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+
+      reader.onload = (e) => {
+        try {
+          const content = e.target.result;
+          let importData;
+
+          // 尝试解析 JSON
+          try {
+            importData = JSON.parse(content);
+          } catch {
+            reject(new Error('文件格式错误：不是有效的 JSON 文件'));
+            return;
+          }
+
+          // 提取 UID 列表
+          let uidsToImport = [];
+
+          if (Array.isArray(importData)) {
+            // 直接是数组
+            uidsToImport = importData.filter(
+              (uid) => typeof uid === 'string' && /^\d{5,}$/.test(uid)
+            );
+          } else if (importData.uids && Array.isArray(importData.uids)) {
+            // 标准导出格式
+            uidsToImport = importData.uids.filter(
+              (uid) => typeof uid === 'string' && /^\d{5,}$/.test(uid)
+            );
+          } else {
+            reject(
+              new Error('文件格式错误：未找到有效的 UID 列表（需要 uids 数组）')
+            );
+            return;
+          }
+
+          if (uidsToImport.length === 0) {
+            reject(new Error('导入失败：文件中没有有效的 UID'));
+            return;
+          }
+
+          const oldSize = blacklistSet.size;
+          let newSize,
+            addedCount,
+            removedCount = 0;
+
+          if (mode === 'replace') {
+            // 替换模式：清空后导入
+            const newSet = new Set(uidsToImport);
+            blacklistSet = newSet;
+            _GM_setValue(
+              CONFIG.STORAGE_KEY,
+              Array.from(blacklistSet).join(',')
+            );
+            newSize = newSet.size;
+            addedCount = uidsToImport.filter(
+              (u) => !blacklistSet.has(u)
+            ).length;
+            removedCount = oldSize;
+          } else {
+            // 合并模式（默认）：保留现有 + 添加新的
+            uidsToImport.forEach((u) => blacklistSet.add(u));
+            _GM_setValue(
+              CONFIG.STORAGE_KEY,
+              Array.from(blacklistSet).join(',')
+            );
+            newSize = blacklistSet.size;
+            addedCount = newSize - oldSize;
+          }
+
+          resolve({
+            success: true,
+            importedCount: uidsToImport.length,
+            addedCount,
+            removedCount,
+            totalCount: newSize,
+            mode,
+            exportTime: importData.exportTime || '未知',
+            exportVersion: importData.version || '未知',
+          });
+        } catch (err) {
+          reject(new Error('导入失败：' + err.message));
+        }
+      };
+
+      reader.onerror = () => {
+        reject(new Error('文件读取失败'));
+      };
+
+      reader.readAsText(file);
+    });
+  }
+
+  // 创建隐藏的文件输入元素
+  function createFileInput(onFileSelected) {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = '.json,.txt';
+    input.style.display = 'none';
+    input.addEventListener('change', (e) => {
+      const file = e.target.files[0];
+      if (file) {
+        onFileSelected(file);
+      }
+      // 清空以便重复选择同一文件
+      input.value = '';
+    });
+    document.body.appendChild(input);
+    return input;
+  }
+
   // === 设置面板 UI ===
   function ensureStyles() {
     const css = `
@@ -789,6 +907,9 @@
     .wbset-lite-btn2{border:0;border-radius:10px;padding:10px 14px;cursor:pointer}
     .wbset-lite-btn2.primary{background:#111;color:#fff}
     .wbset-lite-btn2.ghost{background:#f6f6f6}
+    .wbset-lite-btn2.danger{background:#e74c3c;color:#fff}
+    .wbset-lite-btn2.danger:hover{background:#c0392b}
+    .danger-zone{border:1px solid #e74c3c;border-radius:12px;padding:12px;background:#fdf2f2}
     `;
     if (typeof GM_addStyle === 'function') {
       GM_addStyle(css);
@@ -819,7 +940,7 @@
             </div>
 
             <div class="wbset-lite-sec">
-              <h4>黑名单管理</h4>
+              <h4>🛠️ 手动管理</h4>
               <div class="wbset-lite-row">
                 <textarea id="wbset-lite-uids" rows="2" placeholder="输入一个或多个 UID，支持逗号/空格/换行分隔"></textarea>
               </div>
@@ -831,11 +952,40 @@
               <div class="wbset-lite-row">
                 <span class="wbset-lite-note">当前缓存 UID 数：<b id="wbset-lite-count">-</b></span>
                 <button class="wbset-lite-btn2 ghost" id="wbset-lite-refresh">刷新统计</button>
-                <button class="wbset-lite-btn2 ghost" id="wbset-lite-export">📥 导出备份</button>
               </div>
-              <div class="wbset-lite-row wbset-lite-note">
-                注：轻量版仅增强黑名单功能，不修改微博内容推荐逻辑，不屏蔽热搜、推荐等官方功能。
+              <div class="wbset-lite-row wbset-lite-note">添加/移除后立即写入本地缓存。</div>
+            </div>
+
+            <div class="wbset-lite-sec">
+              <h4>� 黑名单同步</h4>
+              <div class="wbset-lite-row">
+                <button class="wbset-lite-btn2" id="wbset-lite-sync-delta">⚡ 增量同步</button>
+                <button class="wbset-lite-btn2 ghost" id="wbset-lite-sync-five">🔄 同步前5页</button>
+                <button class="wbset-lite-btn2 ghost" id="wbset-lite-sync-full">📡 完整同步</button>
               </div>
+              <div class="wbset-lite-row wbset-lite-note">增量：仅第1页；前5页：扫描前5页增量更新；完整：遍历全部分页。</div>
+            </div>
+
+            <div class="wbset-lite-sec">
+              <h4>�💾 备份与恢复</h4>
+              <div class="wbset-lite-row">
+                <button class="wbset-lite-btn2" id="wbset-lite-export">📤 导出黑名单</button>
+                <button class="wbset-lite-btn2" id="wbset-lite-import-merge">📥 导入（合并）</button>
+                <button class="wbset-lite-btn2 ghost" id="wbset-lite-import-replace">🔄 导入（替换）</button>
+              </div>
+              <div class="wbset-lite-row wbset-lite-note">导出为 JSON 文件；合并保留现有数据；替换完全覆盖。</div>
+            </div>
+
+            <div class="wbset-lite-sec danger-zone">
+              <h4>⚠️ 危险操作</h4>
+              <div class="wbset-lite-row">
+                <button class="wbset-lite-btn2 danger" id="wbset-lite-clear-all">🗑️ 清空本地黑名单</button>
+              </div>
+              <div class="wbset-lite-row wbset-lite-note" style="color:#c0392b;">此操作不可恢复，请先导出备份！</div>
+            </div>
+
+            <div class="wbset-lite-row wbset-lite-note" style="margin-top:8px;">
+              注：轻量版仅增强黑名单功能，不修改微博内容推荐逻辑，不屏蔽热搜、推荐等官方功能。
             </div>
           </div>
           <div class="wbset-lite-ftr">
@@ -872,6 +1022,126 @@
         .addEventListener('click', () => {
           const count = exportBlacklist();
           alert(`✅ 已导出 ${count} 个 UID 到 JSON 文件`);
+        });
+
+      // 同步按钮事件
+      panel.querySelector('#wbset-lite-sync-delta').addEventListener('click', async () => {
+        try {
+          const oldSize = blacklistSet.size;
+          blacklistSet = await deltaSync(blacklistSet);
+          const newSize = blacklistSet.size;
+          $count.textContent = String(newSize);
+          alert(`✅ 增量同步完成！新增 ${newSize - oldSize} 个 UID`);
+        } catch (err) {
+          alert(`❌ 同步失败：${err.message}`);
+        }
+      });
+
+      panel.querySelector('#wbset-lite-sync-five').addEventListener('click', async () => {
+        try {
+          const added = await syncPages(blacklistSet, 5);
+          $count.textContent = String(blacklistSet.size);
+          alert(`✅ 同步前5页完成！新增 ${added} 个 UID`);
+        } catch (err) {
+          alert(`❌ 同步失败：${err.message}`);
+        }
+      });
+
+      panel.querySelector('#wbset-lite-sync-full').addEventListener('click', async () => {
+        try {
+          const confirmFull = confirm(
+            '完整同步将遍历所有黑名单分页，可能需要较长时间。\n\n确定要继续吗？'
+          );
+          if (!confirmFull) return;
+
+          const oldSize = blacklistSet.size;
+          blacklistSet = await fullSyncBlacklist();
+          const newSize = blacklistSet.size;
+          $count.textContent = String(newSize);
+          alert(`✅ 完整同步完成！新增 ${newSize - oldSize} 个 UID（共 ${newSize}）`);
+        } catch (err) {
+          alert(`❌ 同步失败：${err.message}`);
+        }
+      });
+
+      // 导入（合并）
+      const fileInputMerge = createFileInput(async (file) => {
+        try {
+          const result = await importBlacklist(file, 'merge');
+          $count.textContent = String(blacklistSet.size);
+          alert(
+            `✅ 合并成功！\n` +
+              `📂 文件导出时间：${result.exportTime}\n` +
+              `📊 导入 UID 数：${result.importedCount}\n` +
+              `➕ 新增 UID 数：${result.addedCount}\n` +
+              `📋 当前总数：${result.totalCount}\n\n` +
+              `建议点击"重载页面"使更改生效`
+          );
+        } catch (err) {
+          alert(`❌ ${err.message}`);
+        }
+      });
+      panel
+        .querySelector('#wbset-lite-import-merge')
+        .addEventListener('click', () => {
+          fileInputMerge.click();
+        });
+
+      // 导入（替换）
+      const fileInputReplace = createFileInput(async (file) => {
+        const confirmReplace = confirm(
+          `⚠️ 警告：替换模式将清空现有黑名单！\n\n` +
+            `当前黑名单有 ${blacklistSet.size} 个 UID，确定要用导入的数据完全替换吗？\n` +
+            `（建议先导出当前数据作为备份）`
+        );
+        if (!confirmReplace) return;
+
+        try {
+          const result = await importBlacklist(file, 'replace');
+          $count.textContent = String(blacklistSet.size);
+          alert(
+            `✅ 替换成功！\n` +
+              `📂 文件导出时间：${result.exportTime}\n` +
+              `📊 导入 UID 数：${result.importedCount}\n` +
+              `📋 当前总数：${result.totalCount}\n\n` +
+              `建议点击"重载页面"使更改生效`
+          );
+        } catch (err) {
+          alert(`❌ ${err.message}`);
+        }
+      });
+      panel
+        .querySelector('#wbset-lite-import-replace')
+        .addEventListener('click', () => {
+          fileInputReplace.click();
+        });
+
+      // 清空黑名单
+      panel
+        .querySelector('#wbset-lite-clear-all')
+        .addEventListener('click', () => {
+          const currentCount = blacklistSet.size;
+          if (currentCount === 0) {
+            alert('黑名单已经是空的');
+            return;
+          }
+          const confirmClear = confirm(
+            `⚠️ 警告：此操作不可恢复！\n\n` +
+              `确定要清空所有 ${currentCount} 个黑名单 UID 吗？\n` +
+              `（强烈建议先点击"导出黑名单"备份）`
+          );
+          if (!confirmClear) return;
+
+          const doubleConfirm = confirm(
+            `🔴 最后确认：真的要清空吗？\n\n` +
+              `这将删除 ${currentCount} 个 UID，无法恢复！`
+          );
+          if (!doubleConfirm) return;
+
+          blacklistSet = new Set();
+          _GM_setValue(CONFIG.STORAGE_KEY, '');
+          $count.textContent = '0';
+          alert(`✅ 已清空黑名单\n建议点击"重载页面"使更改生效`);
         });
 
       panel.querySelector('#wbset-lite-add').addEventListener('click', () => {
@@ -937,44 +1207,14 @@
     initSettingsButton();
   }
 
-  // === 菜单命令 ===
-  _GM_registerMenuCommand('⚙️ 打开设置面板', openSettingsPanel);
+  // === 菜单命令（精简版）===
 
-  _GM_registerMenuCommand('🔄 更新黑名单', async () => {
-    const oldSize = blacklistSet.size;
-    blacklistSet = await deltaSync(new Set(blacklistSet));
-    _GM_setValue(CONFIG.STORAGE_KEY, [...blacklistSet].join(','));
-    alert(`黑名单更新完成！新增 ${blacklistSet.size - oldSize} 个用户`);
-  });
-
-  _GM_registerMenuCommand('📄 同步前五页', async () => {
-    const added = await syncPages(blacklistSet, 5);
-    alert(`同步五页完成！新增 ${added} 个用户`);
-  });
-
-  _GM_registerMenuCommand('🔄 全量同步', async () => {
-    const oldSize = blacklistSet.size;
-    blacklistSet = await fullSyncBlacklist();
-    alert(
-      `全量同步完成！新增 ${blacklistSet.size - oldSize} 个用户（共 ${blacklistSet.size}）`
-    );
-  });
-
+  // Star
   _GM_registerMenuCommand('⭐ 给我们 Star', () => {
     openGitHub();
   });
 
-  _GM_registerMenuCommand('🔕 不再提醒Star', () => {
-    const shouldDisable = confirm(
-      '确认要关闭 Star 提醒吗？\n\n' + '这将永久停止所有 Star 相关提醒'
-    );
-
-    if (shouldDisable) {
-      _GM_setValue(CONFIG.STAR_REMINDER_DISABLED_KEY, true);
-      alert('✅ Star 提醒已关闭');
-    }
-  });
-
+  // 关于
   _GM_registerMenuCommand('ℹ️ 关于', () => {
     const isDisabled = _GM_getValue(CONFIG.STAR_REMINDER_DISABLED_KEY, false);
     const starStatus = isDisabled ? '🔕 Star提醒已关闭' : '🔔 Star提醒已开启';
@@ -994,6 +1234,9 @@
         `感谢使用！如果有帮助请给我们 Star ⭐`
     );
   });
+
+  // 打开设置面板（放在最后）
+  _GM_registerMenuCommand('⚙️ 打开设置面板', openSettingsPanel);
 
   // 启动完成
   setTimeout(() => {
